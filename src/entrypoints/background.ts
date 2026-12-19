@@ -18,6 +18,7 @@ import { clearPairing, DesktopPort, generatePairingKey, HOST_NAME, loadPairing, 
 import { DesktopUnlocker } from '../lib/desktop-unlock';
 import { consume, grant, loadTarget, saveOffer, shortcutTarget, type Verifiable } from '../lib/reprompt';
 import { closeTarget, replacedSaves } from '../lib/prompts';
+import { addBoundUrl, canBindSite, canManualFill, parseBindMatch, sameSiteFrames, webOrigin, type BindMatch } from '../lib/bind';
 
 interface Ctx extends Verifiable {
   kind: Context['kind'];
@@ -327,10 +328,7 @@ async function isReprompt(vaultId: string, itemId: string): Promise<boolean> {
   return !!v.reprompt;
 }
 
-async function credentialsFor(url: string, vaultId: string, itemId: string) {
-  const list = await candidates(url);
-  if (!list.some((c) => c.vault_id === vaultId && c.item_id === itemId)) throw { code: 'forbidden', message: 'this item is not saved for this site' };
-  const view = (await (await core()).item(vaultId, itemId)) as { content?: { fields: { kind: string; purpose?: string; value: unknown }[] } };
+function extractCredentials(view: { content?: { fields: { kind: string; purpose?: string; value: unknown }[] } }) {
   const fields = view.content?.fields ?? [];
   const text = (p: string) => {
     const v = fields.find((f) => f.purpose === p)?.value;
@@ -339,6 +337,33 @@ async function credentialsFor(url: string, vaultId: string, itemId: string) {
   const totpUri = fields.find((f) => f.kind === 'totp' && typeof f.value === 'string' && f.value)?.value as string | undefined;
   const totp = totpUri ? (npw.otpCode(totpUri, Math.floor(Date.now() / 1000)) as { code: string }).code : undefined;
   return { username: text('username'), password: text('password'), totp };
+}
+
+async function credentialsFor(url: string, vaultId: string, itemId: string) {
+  const list = await candidates(url);
+  if (!list.some((c) => c.vault_id === vaultId && c.item_id === itemId)) throw { code: 'forbidden', message: 'this item is not saved for this site' };
+  const view = (await (await core()).item(vaultId, itemId)) as { content?: { fields: { kind: string; purpose?: string; value: unknown }[] } };
+  return extractCredentials(view);
+}
+
+/** Appends the current site's origin (`domain` or `host`) to an existing login item after explicit user confirmation. */
+async function bindItemUrl(vaultId: string, itemId: string, url: string, match: BindMatch, tabId?: number): Promise<boolean> {
+  const b = await core();
+  const view = await b.item(vaultId, itemId);
+  if (!canBindSite(view)) throw { code: 'forbidden', message: '此条目为只读，无法绑定网站' };
+  const content = view.content;
+  if (!content) throw { code: 'not_found', message: '找不到条目内容' };
+  const { urls, added } = addBoundUrl(content.urls, url, match, () => npw.newShortId('u'));
+  if (!added) return false;
+  content.urls = urls as typeof content.urls;
+  await b.saveItem(vaultId, itemId, content);
+  persistReplica();
+  void doSync();
+  if (tabId !== undefined) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab?.url) void updateBadge(tabId, tab.url).catch(() => {});
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------- cards and identities
@@ -427,10 +452,26 @@ async function fillTab(tabId: number, vaultId: string, itemId: string): Promise<
     if (!/^https?:/.test(f.url)) continue;
     try {
       const creds = await credentialsFor(f.url, vaultId, itemId);
-      await chrome.tabs.sendMessage(tabId, { t: 'fill', ...creds } satisfies ToContent, { frameId: f.frameId });
-      n++;
+      const ok = await chrome.tabs.sendMessage(tabId, { t: 'fill', ...creds } satisfies ToContent, { frameId: f.frameId });
+      if (ok !== false) n++;
     } catch {
       /* this frame is another site */
+    }
+  }
+  touch();
+  return n;
+}
+
+/** Manual popup fill of an item not yet bound to this site: only same-site web frames, never third-party iframes. */
+async function fillTabUnmatched(tabId: number, tabUrl: string, creds: { username: string; password: string; totp?: string }): Promise<number> {
+  const frames = (await chrome.webNavigation.getAllFrames({ tabId })) ?? [];
+  let n = 0;
+  for (const frameId of sameSiteFrames(frames, tabUrl, site)) {
+    try {
+      const ok = await chrome.tabs.sendMessage(tabId, { t: 'fill', ...creds } satisfies ToContent, { frameId });
+      if (ok !== false) n++;
+    } catch {
+      /* frame has no content script */
     }
   }
   touch();
@@ -580,7 +621,7 @@ async function ctxView(n: string): Promise<Context> {
   // locked: an unlocked desktop app can unlock us without the master password
   // (not while an interactive request waits: that one answers by itself)
   if (st.signed_in && !st.unlocked && !unlocker.waiting && (await unlocker.unlock(false).catch(() => false))) st = await b.lockState();
-  const view: Context = { kind: c.kind, origin: c.origin, host: npw.displayHost(c.url), topHost: c.topHost, explicit: c.explicit, signedIn: st.signed_in, locked: !st.unlocked };
+  const view: Context = { kind: c.kind, origin: c.origin, host: npw.displayHost(c.url), site: site(c.url), topHost: c.topHost, explicit: c.explicit, signedIn: st.signed_in, locked: !st.unlocked };
   if (!st.unlocked) {
     if (st.signed_in && (await desktopPaired(st.account_id))) {
       // the user clicked the NyaPassword button: ask the desktop app (once per menu);
@@ -705,6 +746,29 @@ async function fromPage(msg: PageRequest, sender: chrome.runtime.MessageSender):
       await verifyFor(c, msg.vault_id, msg.item_id, msg.password);
       return true;
     }
+    case 'ctx:search': {
+      const c = contexts.get(msg.n);
+      if (!c || c.kind !== 'fill' || isProfile(c.fieldKind)) throw { code: 'not_found', message: 'expired' };
+      if (!(await b.lockState()).unlocked) return [];
+      const q = typeof msg.query === 'string' ? msg.query.trim() : '';
+      if (!q) return [];
+      const matched = new Set((await candidates(c.url)).map((x) => `${x.vault_id}/${x.item_id}`));
+      const items = (await b.listItems({ template: 'login', query: q }))
+        .filter((v) => !v.deleted && !v.archived)
+        .slice(0, 30);
+      return items.map((v): Candidate => ({
+        vault_id: v.vault_id,
+        item_id: v.item_id,
+        title: v.title,
+        username: v.subtitle,
+        has_totp: v.has_totp,
+        passkeys: v.passkeys,
+        reprompt: !!v.reprompt,
+        read_only: !!v.read_only,
+        bound: matched.has(`${v.vault_id}/${v.item_id}`),
+        urls: v.urls.slice(0, 3).map((u) => npw.displayHost(u)),
+      }));
+    }
     case 'ctx:fill': {
       const c = contexts.get(msg.n);
       if (!c) throw { code: 'not_found', message: 'expired' };
@@ -715,7 +779,22 @@ async function fromPage(msg: PageRequest, sender: chrome.runtime.MessageSender):
         await requireVisibleMenu(c, msg.n);
         await requireVerified(c, choice);
         const profile = await profileValues(c.fieldKind!, msg.vault_id, msg.item_id);
-        await chrome.tabs.sendMessage(c.tabId, { t: 'fill', n: msg.n, profile } satisfies ToContent, { frameId: c.frameId });
+        const filled = await chrome.tabs.sendMessage(c.tabId, { t: 'fill', n: msg.n, profile } satisfies ToContent, { frameId: c.frameId });
+        return filled !== false;
+      }
+      if (msg.unmatched) {
+        if (c.kind !== 'fill') throw { code: 'forbidden', message: 'invalid context' };
+        const match = msg.bind === undefined ? undefined : parseBindMatch(msg.bind);
+        if (msg.bind !== undefined && !match) throw { code: 'invalid', message: '无效的绑定模式' };
+        const view = await b.item(msg.vault_id, msg.item_id);
+        if (!canManualFill(view)) throw { code: 'forbidden', message: '只能填写登录条目' };
+        if (match && !canBindSite(view)) throw { code: 'forbidden', message: '此条目为只读，无法绑定网站' };
+        await requireVisibleMenu(c, msg.n);
+        await requireVerified(c, { vault_id: msg.vault_id, item_id: msg.item_id, reprompt: !!view.reprompt });
+        const creds = extractCredentials(view);
+        const filled = await chrome.tabs.sendMessage(c.tabId, { t: 'fill', n: msg.n, ...creds } satisfies ToContent, { frameId: c.frameId });
+        if (filled === false) return false;
+        if (match) await bindItemUrl(msg.vault_id, msg.item_id, c.url, match, c.tabId);
         return true;
       }
       const choice = (await candidates(c.url)).find((x) => x.vault_id === msg.vault_id && x.item_id === msg.item_id);
@@ -723,8 +802,8 @@ async function fromPage(msg: PageRequest, sender: chrome.runtime.MessageSender):
       await requireVisibleMenu(c, msg.n);
       await requireVerified(c, choice);
       const creds = await credentialsFor(c.url, msg.vault_id, msg.item_id);
-      await chrome.tabs.sendMessage(c.tabId, { t: 'fill', n: msg.n, ...creds } satisfies ToContent, { frameId: c.frameId });
-      return true;
+      const filled = await chrome.tabs.sendMessage(c.tabId, { t: 'fill', n: msg.n, ...creds } satisfies ToContent, { frameId: c.frameId });
+      return filled !== false;
     }
     case 'ctx:generate': {
       const c = contexts.get(msg.n);
@@ -810,6 +889,20 @@ async function fromPage(msg: PageRequest, sender: chrome.runtime.MessageSender):
       return true;
     }
     case 'popup:fill': {
+      if (msg.unmatched) {
+        const tab = await chrome.tabs.get(msg.tabId);
+        if (!tab.url || !webOrigin(tab.url)) throw { code: 'forbidden', message: '当前页面不支持填写' };
+        const match = msg.bind === undefined ? undefined : parseBindMatch(msg.bind);
+        if (msg.bind !== undefined && !match) throw { code: 'invalid', message: '无效的绑定模式' };
+        const view = await b.item(msg.vault_id, msg.item_id);
+        if (!canManualFill(view)) throw { code: 'forbidden', message: '只能填写登录条目' };
+        if (match && !canBindSite(view)) throw { code: 'forbidden', message: '此条目为只读，无法绑定网站' };
+        await requireVerified(popupGrant, { vault_id: msg.vault_id, item_id: msg.item_id, reprompt: !!view.reprompt });
+        const creds = extractCredentials(view);
+        const n = await fillTabUnmatched(msg.tabId, tab.url, creds);
+        if (match) await bindItemUrl(msg.vault_id, msg.item_id, tab.url, match, msg.tabId);
+        return n;
+      }
       await requireVerified(popupGrant, { vault_id: msg.vault_id, item_id: msg.item_id, reprompt: await isReprompt(msg.vault_id, msg.item_id) });
       return fillTab(msg.tabId, msg.vault_id, msg.item_id);
     }

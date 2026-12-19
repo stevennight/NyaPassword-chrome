@@ -14,7 +14,7 @@ import type { Rect, ToContent } from '../lib/rpc';
 import { send } from '../lib/rpc';
 
 const MENU_W = 340;
-const MENU_H = 300;
+const MENU_H = 340;
 const MENU_MIN_H = 160;
 const PROMPT_H = 330;
 /** postMessage key of the "where is this frame in the top frame's viewport" question */
@@ -293,12 +293,12 @@ export default defineContentScript({
 
     // ------------------------------------------------------------ fill
 
-    function fill(msg: Extract<ToContent, { t: 'fill' }>) {
-      if (!menuTrusted(msg.n)) return;
+    function fill(msg: Extract<ToContent, { t: 'fill' }>): boolean {
+      if (!menuTrusted(msg.n)) return false;
       rescan();
       if (msg.profile) {
         const p = (active && profileOf(active, profiles)) ?? profiles[0];
-        if (!p) return;
+        if (!p) return false;
         filling = true;
         fillProfile(p, msg.profile);
         filling = false;
@@ -306,10 +306,10 @@ export default defineContentScript({
         if (msg.n) closeFrame(msg.n);
         closeMenus();
         hideIcon();
-        return;
+        return true;
       }
       const form = (active && loginFormOf(active)) ?? forms.find((f) => f.password && !f.isNew) ?? forms[0];
-      if (!form) return;
+      if (!form) return false;
       filling = true;
       if (msg.generatedUsername) {
         if (form.username) setValue(form.username, msg.generatedUsername);
@@ -327,6 +327,7 @@ export default defineContentScript({
       if (msg.n) closeFrame(msg.n);
       closeMenus();
       hideIcon();
+      return true;
     }
 
     // ------------------------------------------------------------ save
@@ -445,7 +446,7 @@ export default defineContentScript({
     // ------------------------------------------------------------ from the service worker
 
     browser.runtime.onMessage.addListener((msg: ToContent, _sender: unknown, sendResponse: (r: unknown) => void) => {
-      if (msg.t === 'fill') fill(msg);
+      if (msg.t === 'fill') sendResponse(fill(msg));
       if (msg.t === 'close') {
         if (remote?.n === msg.n) remote = null;
         closeFrame(msg.n);

@@ -2,6 +2,9 @@
 // accepted from extension pages; content scripts get a narrow set whose
 // origin the service worker takes from Chrome, never from the message.
 
+import type { BindMatch } from './bind';
+export type { BindMatch };
+
 export interface Candidate {
   vault_id: string;
   item_id: string;
@@ -11,6 +14,12 @@ export interface Candidate {
   passkeys: number;
   /** "使用前需要验证": the master password is asked before filling (`ctx:verify`). */
   reprompt?: boolean;
+  /** From a newer format major version: can be filled, cannot be modified (no binding). */
+  read_only?: boolean;
+  /** Search result: whether this item already matches the current page. */
+  bound?: boolean;
+  /** Search result: display hosts of existing saved URLs (non-secret). */
+  urls?: string[];
 }
 
 /** What an inline menu / prompt iframe gets for its nonce. */
@@ -18,6 +27,8 @@ export interface Context {
   kind: 'fill' | 'save' | 'passkey';
   origin: string;
   host: string;
+  /** registrable domain (eTLD+1) of the frame's URL */
+  site?: string;
   /** set when the field is in a frame of another site than the page the user sees */
   topHost?: string;
   signedIn: boolean;
@@ -91,7 +102,8 @@ export type PageRequest =
   /** The menu's "用桌面端解锁": an interactive request to the desktop app. */
   | { t: 'ctx:desktop'; n: string }
   | { t: 'ctx:verify'; n: string; vault_id: string; item_id: string; password: string }
-  | { t: 'ctx:fill'; n: string; vault_id: string; item_id: string }
+  | { t: 'ctx:search'; n: string; query: string }
+  | { t: 'ctx:fill'; n: string; vault_id: string; item_id: string; unmatched?: boolean; bind?: BindMatch }
   /** Fill a generated password (default) or, on a username field, a generated username. */
   | { t: 'ctx:generate'; n: string; what?: 'password' | 'username' }
   | { t: 'ctx:save'; n: string; vault_id?: string; never?: boolean; edit?: SaveEdit }
@@ -99,7 +111,7 @@ export type PageRequest =
   | { t: 'ctx:resize'; n: string; h: number }
   | { t: 'ctx:passkey'; n: string; choice: { vault_id: string; item_id: string; passkey_id?: string } | { create: true; vault_id: string; target?: { vault_id: string; item_id: string } } }
   | { t: 'ctx:cancel'; n: string; fallback?: boolean }
-  | { t: 'popup:fill'; tabId: number; vault_id: string; item_id: string }
+  | { t: 'popup:fill'; tabId: number; vault_id: string; item_id: string; unmatched?: boolean; bind?: BindMatch }
   | { t: 'popup:candidates'; url: string }
   | { t: 'popup:verify'; vault_id: string; item_id: string; password: string }
   | { t: 'popup:secret'; vault_id: string; item_id: string; what: 'username' | 'password' | 'totp' }

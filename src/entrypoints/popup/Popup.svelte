@@ -6,7 +6,9 @@
   import { errorText } from '$lib/i18n';
   import TotpCode from '../../../../common/web/src/components/TotpCode.svelte';
   import Logo from '../../../../common/web/src/components/Logo.svelte';
-  import { send, type Candidate, type DesktopStatus } from '../../lib/rpc';
+  import { send, type BindMatch, type Candidate, type DesktopStatus } from '../../lib/rpc';
+  import { siteOf } from '../../lib/bridge-ext';
+  import { defaultBindMatch, isSecureWebOrigin, supportsDomainBind, webOrigin } from '../../lib/bind';
   import { vault } from '$lib/vault.svelte';
 
   let { bridge }: { bridge: Bridge } = $props();
@@ -34,10 +36,22 @@
   let deskWaiting = $state(false);
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   // "使用前需要验证" items: the master password before filling / copying a secret
-  let verifying = $state<{ it: ItemView; action: 'fill' | 'password' | 'totp' } | null>(null);
+  let verifying = $state<{ it: ItemView; action: 'fill' | 'password' | 'totp'; unmatched?: boolean; bind?: BindMatch } | null>(null);
   let vpw = $state('');
   let vbusy = $state(false);
   let verror = $state('');
+  // manual fill of an unbound login from search: user confirmation + optional bind
+  let confirming = $state<ItemView | null>(null);
+  let bindMatch = $state<BindMatch>('domain');
+  let fillBusy = $state(false);
+
+  const webTab = $derived(!!tab?.id && !!tab?.url && !!webOrigin(tab.url));
+  const tabOrigin = $derived(webTab && tab?.url ? (webOrigin(tab.url) ?? '') : '');
+  const tabHost = $derived(webTab && tab?.url ? bridge.displayHost(tab.url) : '');
+  const tabSite = $derived(webTab && tab?.url ? siteOf(tab.url) : '');
+  const hereKeys = $derived(new Set(here.map((it) => `${it.vault_id}/${it.item_id}`)));
+  const domainBindable = $derived(!!tabOrigin && supportsDomainBind(tabOrigin));
+  const insecureTab = $derived(!!tabOrigin && !isSecureWebOrigin(tabOrigin));
 
   onMount(() => {
     void (async () => {
@@ -133,16 +147,46 @@
     }
   }
 
-  async function fill(it: ItemView, verified = false) {
-    if (!tab?.id) return;
-    if (it.reprompt && !verified) return ask(it, 'fill');
-    const n = await send<number>({ t: 'popup:fill', tabId: tab.id, vault_id: it.vault_id, item_id: it.item_id });
-    if (n > 0) window.close();
-    else flash('这个页面上没有找到可以填写的登录框');
+  function requestFill(it: ItemView) {
+    if (!webTab) return;
+    if (hereKeys.has(`${it.vault_id}/${it.item_id}`)) {
+      void fill(it);
+      return;
+    }
+    confirming = it;
+    bindMatch = defaultBindMatch(tabOrigin);
   }
 
-  function ask(it: ItemView, action: 'fill' | 'password' | 'totp') {
-    verifying = { it, action };
+  async function fill(it: ItemView, verified = false, opts?: { unmatched?: boolean; bind?: BindMatch }) {
+    if (!tab?.id || fillBusy) return;
+    if (it.reprompt && !verified) return ask(it, 'fill', opts);
+    fillBusy = true;
+    try {
+      const n = await send<number>({
+        t: 'popup:fill',
+        tabId: tab.id,
+        vault_id: it.vault_id,
+        item_id: it.item_id,
+        unmatched: opts?.unmatched,
+        bind: opts?.bind,
+      });
+      if (n > 0) window.close();
+      else if (opts?.bind) {
+        confirming = null;
+        await refresh();
+        flash('已绑定此网站，但页面上没有找到可填写的登录框');
+      } else {
+        flash('这个页面上没有找到可以填写的登录框');
+      }
+    } catch (err) {
+      flash((err as { message?: string }).message || '填写失败');
+    } finally {
+      fillBusy = false;
+    }
+  }
+
+  function ask(it: ItemView, action: 'fill' | 'password' | 'totp', opts?: { unmatched?: boolean; bind?: BindMatch }) {
+    verifying = { it, action, unmatched: opts?.unmatched, bind: opts?.bind };
     vpw = '';
     verror = '';
   }
@@ -151,14 +195,14 @@
   async function verifyAndRun(e: Event) {
     e.preventDefault();
     if (!verifying || vbusy) return;
-    const { it, action } = verifying;
+    const { it, action, unmatched, bind } = verifying;
     vbusy = true;
     verror = '';
     try {
       await send({ t: 'popup:verify', vault_id: it.vault_id, item_id: it.item_id, password: vpw });
       vpw = '';
       verifying = null;
-      if (action === 'fill') await fill(it, true);
+      if (action === 'fill') await fill(it, true, unmatched ? { unmatched, bind } : undefined);
       else await copy(it, action, true);
     } catch (err) {
       const x = err as { code: string; message: string };
@@ -186,6 +230,7 @@
   }
 
   async function search() {
+    confirming = null;
     results = q.trim() ? (await bridge.listItems({ query: q })).slice(0, 30) : [];
   }
 
@@ -196,6 +241,8 @@
 
   async function lock() {
     await bridge.lock();
+    confirming = null;
+    verifying = null;
     await refresh();
   }
 
@@ -291,7 +338,7 @@
     {#if verifying}
       <form class="verify" onsubmit={verifyAndRun}>
         <div class="t">🔒 {verifying.it.title}</div>
-        <div class="muted small">这个条目设置了“使用前需要验证”。{verifying.action === 'fill' ? '填写' : verifying.action === 'password' ? '复制密码' : '复制验证码'}前，请输入主密码。</div>
+        <div class="muted small">这个条目设置了“使用前需要验证”。{verifying.action === 'fill' ? (verifying.bind ? '填写并绑定' : '填写') : verifying.action === 'password' ? '复制密码' : '复制验证码'}前，请输入主密码。</div>
         <!-- svelte-ignore a11y_autofocus -->
         <input class="input" type="password" bind:value={vpw} placeholder="主密码" autofocus disabled={vbusy} />
         <div class="row">
@@ -301,11 +348,52 @@
         </div>
         {#if verror}<div class="banner bad small">{verror}</div>{/if}
       </form>
+    {:else if confirming && webTab}
+      {@const a = avatar(confirming.title, confirming.template)}
+      <div class="verify">
+        <div class="t">确认填写到 {tabHost}</div>
+        <div class="muted small">该条目尚未绑定当前网站，请确认网站地址可信后再继续。</div>
+        {#if insecureTab}<div class="warn small">⚠ 当前页面未加密（http），确认可信再填写。</div>{/if}
+        <div class="card">
+          <div class="ico" style="background:{a.color}">{a.letter}</div>
+          <div class="grow minw">
+            <div class="t">{confirming.reprompt ? '🔒 ' : ''}{confirming.title}</div>
+            <div class="s">{confirming.subtitle || '（无用户名）'}</div>
+            {#if confirming.urls?.length}
+              <div class="faint small urls">已绑定：{confirming.urls.slice(0, 2).map((u) => bridge.displayHost(u)).join('、')}{confirming.urls.length > 2 ? ' 等' : ''}</div>
+            {/if}
+          </div>
+        </div>
+        {#if confirming.read_only}
+          <div class="faint small">此条目为只读，仅支持本次填写，无法绑定当前网站。</div>
+        {:else if domainBindable}
+          <div class="mode-grp" role="radiogroup" aria-label="绑定方式">
+            <button type="button" role="radio" aria-checked={bindMatch === 'domain'} class="mode" class:on={bindMatch === 'domain'} onclick={() => (bindMatch = 'domain')}>
+              <span class="mt">域名匹配</span>
+              <span class="ms">{tabSite || tabHost}（含子域）</span>
+            </button>
+            <button type="button" role="radio" aria-checked={bindMatch === 'host'} class="mode" class:on={bindMatch === 'host'} onclick={() => (bindMatch = 'host')}>
+              <span class="mt">主机匹配</span>
+              <span class="ms">仅 {tabHost}</span>
+            </button>
+          </div>
+        {:else}
+          <div class="faint small">绑定方式：主机匹配（仅 {tabHost}）</div>
+        {/if}
+        <div class="row c-acts">
+          <button type="button" class="btn ghost sm" disabled={fillBusy} onclick={() => (confirming = null)}>‹ 返回</button>
+          <span class="spacer"></span>
+          <button type="button" class="btn sm" disabled={fillBusy} onclick={() => fill(confirming!, false, { unmatched: true })}>仅本次填写</button>
+          {#if !confirming.read_only}
+            <button type="button" class="btn primary sm" disabled={fillBusy} onclick={() => fill(confirming!, false, { unmatched: true, bind: bindMatch })}>填写并绑定</button>
+          {/if}
+        </div>
+      </div>
     {/if}
     <input class="input" bind:value={q} oninput={search} placeholder="搜索全部条目（支持拼音）" />
     {#if !q}
       <div class="grp">此网站 · {tab?.url ? bridge.displayHost(tab.url) : ''}</div>
-      {#each here as it (it.item_id)}
+      {#each here as it (`${it.vault_id}/${it.item_id}`)}
         {@const a = avatar(it.title, it.template)}
         <div class="it">
           <div class="ico" style="background:{a.color}">{a.letter}</div>
@@ -320,17 +408,33 @@
           </div>
         {/if}
       {:else}
-        <div class="faint small pad">没有保存这个网站的登录</div>
+        <div class="faint small pad">{webTab ? '没有保存这个网站的登录，可在上方搜索后填写或绑定' : '没有保存这个网站的登录'}</div>
       {/each}
     {:else}
-      {#each results as it (it.item_id)}
+      {#each results as it (`${it.vault_id}/${it.item_id}`)}
         {@const a = avatar(it.title, it.template)}
+        {@const canFillHere = it.template === 'login' && webTab}
         <div class="it">
           <div class="ico" style="background:{a.color}">{a.letter}</div>
-          <div class="grow"><div class="t">{it.reprompt ? '🔒 ' : ''}{it.title}</div><div class="s">{it.subtitle}</div></div>
-          <button class="btn sm" onclick={() => copy(it, 'password')}>密码</button>
-          {#if it.has_totp}<button class="btn sm" onclick={() => copy(it, 'totp')}>验证码</button>{/if}
+          {#if canFillHere}
+            <button class="grow txt" onclick={() => (open = open?.item_id === it.item_id ? null : it)}>
+              <div class="t">{it.reprompt ? '🔒 ' : ''}{it.title}</div>
+              <div class="s">{it.subtitle}{hereKeys.has(`${it.vault_id}/${it.item_id}`) ? ' · 已绑定此网站' : ''}</div>
+            </button>
+            <button class="btn sm primary" onclick={() => requestFill(it)}>填写</button>
+          {:else}
+            <div class="grow minw"><div class="t">{it.reprompt ? '🔒 ' : ''}{it.title}</div><div class="s">{it.subtitle}</div></div>
+            <button class="btn sm" onclick={() => copy(it, 'password')}>密码</button>
+            {#if it.has_totp}<button class="btn sm" onclick={() => copy(it, 'totp')}>验证码</button>{/if}
+          {/if}
         </div>
+        {#if canFillHere && open?.item_id === it.item_id}
+          <div class="acts">
+            <button class="btn sm" onclick={() => copy(it, 'username')}>复制用户名</button>
+            <button class="btn sm" onclick={() => copy(it, 'password')}>复制密码</button>
+            {#if it.has_totp}<button class="btn sm" onclick={() => copy(it, 'totp')}>复制验证码</button>{/if}
+          </div>
+        {/if}
       {:else}
         <div class="faint small pad">没有匹配的条目</div>
       {/each}
@@ -356,13 +460,23 @@
   .grp { font-size: 11.5px; color: var(--text-3); font-weight: 600; padding-top: 4px; }
   .it { display: flex; align-items: center; gap: 8px; padding: 6px 4px; border-radius: 8px; }
   .it:hover { background: var(--surface-2); }
-  .it .ico { width: 30px; height: 30px; font-size: 13px; }
+  .it .ico, .card .ico { width: 30px; height: 30px; font-size: 13px; flex: none; }
   .txt { border: 0; background: none; text-align: left; padding: 0; min-width: 0; }
+  .minw { min-width: 0; }
   .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .s { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .s, .urls { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .urls { font-size: 11.5px; color: var(--text-3); }
   .acts { display: flex; gap: 6px; padding: 0 4px 6px 42px; flex-wrap: wrap; }
   .pad { padding: 6px 4px; }
   .verify { display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); border-radius: 10px; padding: 10px; }
+  .warn { background: var(--warn-bg, #fff4e0); color: var(--warn, #8a5300); border-radius: 8px; padding: 6px 8px; line-height: 1.4; }
+  .card { display: flex; align-items: center; gap: 8px; background: var(--surface); border-radius: 8px; padding: 7px 8px; }
+  .mode-grp { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .mode { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); text-align: left; cursor: pointer; min-width: 0; }
+  .mode.on { border-color: var(--accent); background: var(--sel); }
+  .mt { font-size: 12px; font-weight: 600; color: var(--text); }
+  .ms { font-size: 11px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .c-acts { gap: 6px; }
   .gen { display: flex; gap: 8px; align-items: center; background: var(--surface-2); border-radius: 8px; padding: 6px 8px; word-break: break-all; }
   .settings { display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); border-radius: 10px; padding: 10px; }
   .settings .opt { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }

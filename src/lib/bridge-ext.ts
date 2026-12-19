@@ -10,6 +10,9 @@ import { b64, send, unb64 } from './rpc';
 
 const call = <T>(m: string, ...a: unknown[]) => send<T>({ t: 'call', m, a });
 
+/** Registrable domain (eTLD+1) of a URL; safe to call after `createBridge()` resolves. */
+export const siteOf = (u: string): string => npw.siteOf(u);
+
 export async function createBridge(): Promise<Bridge> {
   await init();
   const asyncMethods = [
